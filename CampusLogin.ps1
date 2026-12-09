@@ -1,0 +1,248 @@
+﻿param([ValidateSet('Run','Setup','Check')][string]$Mode = 'Setup')
+$ErrorActionPreference = 'Stop'
+# A launcher may pass module paths from a different PowerShell edition.
+$env:PSModulePath = [IO.Path]::Combine($PSHOME,'Modules') + ';' + $env:PSModulePath
+$school = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'school.json') | ConvertFrom-Json
+$portal = $school.portal
+$campusProfiles = @($school.networks)
+$stateDir = Join-Path $env:LOCALAPPDATA 'CampusLogin-DrCOM'
+$configPath = Join-Path $stateDir 'account.xml'
+$providers = [ordered]@{}
+foreach ($item in $school.providers.PSObject.Properties) { $providers[$item.Name] = [string]$item.Value }
+
+function Get-CampusAdapter {
+    $route = @(Find-NetRoute -RemoteIPAddress ([uri]$portal).Host -ErrorAction SilentlyContinue |
+        Where-Object { $_.IPAddress } | Select-Object -First 1)
+    if (!$route.Count) { return }
+    $index = $route[0].InterfaceIndex
+    $profile = Get-NetConnectionProfile -InterfaceIndex $index -ErrorAction SilentlyContinue
+    if ($profile.Name -cnotin $campusProfiles) { return }
+    $ip = $route[0].IPAddress
+    $encodedIP = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($ip))
+    $config = Get-PortalResult ':801/eportal/portal/page/loadConfig' @{
+        wlan_user_ip=$encodedIP; wlan_vlan_id=0; wlan_ac_ip=''
+    }
+    if ($config.data.program_index -cne $school.programIndex -or [string]$config.data.login_method -ne '1') { return }
+    $mac = (Get-NetAdapter -InterfaceIndex $index).MacAddress -replace '[-:]',''
+    if ($mac -match '^[0-9A-Fa-f]{12}$') {
+        [pscustomobject]@{ IP=$ip; Mac=$mac; Profile=$profile.Name }
+    }
+}
+
+function Read-Direct([string]$Address) {
+    $request = [Net.HttpWebRequest]::Create($Address)
+    $request.Proxy = $null
+    $request.AllowAutoRedirect = $false
+    $request.Timeout = 5000
+    $request.ReadWriteTimeout = 5000
+    $response = $request.GetResponse()
+    try {
+        if ([int]$response.StatusCode -ne 200) { throw '响应状态异常' }
+        $reader = New-Object IO.StreamReader($response.GetResponseStream())
+        try { $reader.ReadToEnd() } finally { $reader.Dispose() }
+    } finally { $response.Dispose() }
+}
+
+function Get-PortalResult([string]$Path, [System.Collections.IDictionary]$Fields) {
+    $query = foreach ($key in $Fields.Keys) {
+        $key + '=' + [uri]::EscapeDataString([string]$Fields[$key])
+    }
+    $raw = Read-Direct ($portal + $Path + '?callback=dr1003&' + ($query -join '&') + '&v=' + [DateTime]::UtcNow.Ticks)
+    if ($raw -notmatch '(?s)^\s*dr1003\s*\(\s*(\{.*\})\s*\)\s*;?\s*$') { throw '无法识别学校认证响应' }
+    $Matches[1] | ConvertFrom-Json
+}
+
+function Get-CampusState {
+    $state = Get-PortalResult '/drcom/chkstatus' @{}
+    if ([string]$state.result -eq '1') { return 'Online' }
+    if ([string]$state.result -ne '0') { throw '无法确认认证状态' }
+    try {
+        if ((Read-Direct 'https://www.msftconnecttest.com/connecttest.txt').Trim() -eq 'Microsoft Connect Test') { return 'Online' }
+    } catch { }
+    try {
+        if ((Read-Direct 'https://www.baidu.com/') -match '(?i)<html\b') { return 'Online' }
+    } catch { }
+    'LoginNeeded'
+}
+
+function Get-AccessController($Adapter) {
+    # The portal reads the controller from its redirect URL. Without one its defaults are empty.
+    $controller = @{IP=''; Name=''}
+    if ($Adapter.Profile -ceq $school.controller.network) {
+        $controller = @{IP=$school.controller.ip; Name=$school.controller.name}
+    }
+    $probe = [Net.HttpWebRequest]::Create('http://www.msftconnecttest.com/connecttest.txt')
+    $probe.Proxy = $null
+    $probe.AllowAutoRedirect = $false
+    $probe.Timeout = 4000
+    try {
+        $response = $probe.GetResponse()
+        try { $location = $response.Headers['Location'] } finally { $response.Dispose() }
+        if ($location) {
+            $url = [uri]$location
+            if ($url.IsAbsoluteUri -and $url.GetLeftPart([UriPartial]::Authority) -eq $portal -and $url.AbsolutePath -eq '/a79.htm') {
+                Add-Type -AssemblyName System.Web
+                $query = [Web.HttpUtility]::ParseQueryString($url.Query)
+                if (!$query['wlanuserip'] -or $query['wlanuserip'] -eq $Adapter.IP) {
+                    $controller = @{IP=[string]$query['wlanacip']; Name=[string]$query['wlanacname']}
+                }
+            }
+        }
+    } catch [Net.WebException] { }
+    return $controller
+}
+
+function Get-LoginFields($Settings, $Adapter, $Controller) {
+    $suffix = $providers[[string]$Settings.Provider]
+    if ($null -eq $suffix) { throw '运营商配置无效' }
+    $account = $Settings.Credential.UserName
+    if ($suffix -and !$account.EndsWith($suffix, [StringComparison]::OrdinalIgnoreCase)) { $account += $suffix }
+    [ordered]@{
+        login_method=1; user_account=$account; user_password=$Settings.Credential.GetNetworkCredential().Password
+        wlan_user_ip=$Adapter.IP; wlan_user_ipv6=''; wlan_user_mac=$Adapter.Mac
+        wlan_ac_ip=$Controller.IP; wlan_ac_name=$Controller.Name; jsVersion='4.2'; terminal_type=1; lang='zh'
+    }
+}
+
+function Invoke-CampusLogin([int]$Attempts) {
+    if (!(Test-Path -LiteralPath $configPath)) { return '等待首次设置账号。' }
+    for ($i = 0; $i -lt $Attempts; $i++) {
+        try {
+            $nic = Get-CampusAdapter
+            if ($nic) {
+                if ((Get-CampusState) -eq 'Online') { return '已联网，已跳过登录。' }
+                # During sign-in Windows may acquire an address before Internet access settles.
+                Start-Sleep -Seconds 4
+                $nic = Get-CampusAdapter
+                if ($nic) {
+                    if ((Get-CampusState) -eq 'Online') { return '已联网，已跳过登录。' }
+                    break
+                }
+            }
+        } catch { $nic = $null }
+        if ($i + 1 -lt $Attempts) { Start-Sleep -Seconds 4 }
+    }
+    if (!$nic) { return '未检测到目标校园网或认证页暂不可用。' }
+    $settings = Import-Clixml -LiteralPath $configPath
+    $controller = Get-AccessController $nic
+    $fields = Get-LoginFields $settings $nic $controller
+    try {
+        $answer = Get-PortalResult ':801/eportal/portal/login' $fields
+    } catch { return '已尝试提交，未收到可确认的登录结果。' }
+    if ([string]$answer.result -in '1','ok') { return '校园网认证成功。' }
+    if ([string]$answer.ret_code -eq '2') { return '学校认证系统提示：终端 IP 已经在线。' }
+    $code = [string]$answer.ret_code
+    if ($code -notmatch '^\d{1,8}$') { $code = '未知' }
+    "认证未通过（返回码 $code）。请核对账号、密码和运营商。"
+}
+
+function Show-Settings {
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -AssemblyName System.Drawing
+    [Windows.Forms.Application]::EnableVisualStyles()
+    $form = New-Object Windows.Forms.Form
+    $form.Text = '校园网自动登录'
+    $form.Font = New-Object Drawing.Font('Microsoft YaHei UI',10)
+    $form.ClientSize = New-Object Drawing.Size(470,352)
+    $form.FormBorderStyle = 'FixedDialog'
+    $form.MaximizeBox = $false
+    $form.StartPosition = 'CenterScreen'
+    $form.AutoScaleMode = 'Dpi'
+    $form.TopMost = $true
+    $inputs = @()
+    $names = @('校园网账号','密码','运营商')
+    for ($row=0; $row -lt 3; $row++) {
+        $y = 22 + 40*$row
+        $label = New-Object Windows.Forms.Label
+        $label.Text = $names[$row]
+        $label.SetBounds(22,$y,95,28)
+        $form.Controls.Add($label)
+        if ($row -eq 2) {
+            $box = New-Object Windows.Forms.ComboBox
+            $box.DropDownStyle = 'DropDownList'
+            $box.Items.AddRange([object[]]@($providers.Keys))
+        } else { $box = New-Object Windows.Forms.TextBox }
+        $box.SetBounds(125,$y,265,28)
+        $form.Controls.Add($box)
+        $inputs += $box
+    }
+    $inputs[1].UseSystemPasswordChar = $true
+    $networkLabel = New-Object Windows.Forms.Label
+    $networkLabel.Text = "校园 Wi-Fi 名称`n每行一个"
+    $networkLabel.SetBounds(22,147,104,58)
+    $form.Controls.Add($networkLabel)
+    $networksBox = New-Object Windows.Forms.TextBox
+    $networksBox.Multiline = $true
+    $networksBox.AcceptsReturn = $true
+    $networksBox.ScrollBars = 'Vertical'
+    $networksBox.WordWrap = $false
+    $networksBox.SetBounds(125,144,310,90)
+    $networksBox.Lines = [string[]]$campusProfiles
+    $form.Controls.Add($networksBox)
+    $saved = $null
+    if (Test-Path -LiteralPath $configPath) {
+        $saved = Import-Clixml -LiteralPath $configPath
+        $inputs[0].Text = $saved.Credential.UserName
+        $inputs[2].SelectedItem = $saved.Provider
+        if ($saved.PSObject.Properties['Networks']) { $networksBox.Lines = [string[]]$saved.Networks }
+    }
+    $hint = New-Object Windows.Forms.Label
+    $hint.Text = '密码由 Windows 加密保存在当前用户下。'
+    if ($saved) { $hint.Text = '修改 Wi-Fi 或运营商时，可以留空密码沿用已存密码。' }
+    $hint.SetBounds(22,246,426,48)
+    $form.Controls.Add($hint)
+    $save = New-Object Windows.Forms.Button
+    $save.Text = '保存并检查联网'
+    $save.SetBounds(281,300,154,34)
+    $form.Controls.Add($save)
+    $form.AcceptButton = $save
+    $save.Add_Click({
+        $account = $inputs[0].Text.Trim()
+        $reuse = $saved -and $saved.Credential.UserName -ceq $account -and !$inputs[1].Text
+        if (!$account -or (!$inputs[1].Text -and !$reuse) -or $inputs[2].SelectedIndex -lt 0) {
+            $hint.Text = '请填好账号、密码，然后选择运营商。'
+            return
+        }
+        $networks = @($networksBox.Lines | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique)
+        if (!$networks.Count) { $hint.Text = '请输入至少一个校园 Wi-Fi 名称。'; return }
+        try {
+            if ($reuse) { $cred = $saved.Credential }
+            else {
+                $secure = ConvertTo-SecureString $inputs[1].Text -AsPlainText -Force
+                $cred = New-Object Management.Automation.PSCredential($account,$secure)
+            }
+            [IO.Directory]::CreateDirectory($stateDir) | Out-Null
+            $temp = Join-Path $stateDir ([guid]::NewGuid().ToString() + '.tmp')
+            try {
+                [pscustomobject]@{Credential=$cred; Provider=$inputs[2].SelectedItem.ToString(); Networks=$networks} | Export-Clixml -LiteralPath $temp
+                if ([IO.File]::Exists($configPath)) { [IO.File]::Replace($temp,$configPath,[System.Management.Automation.Language.NullString]::Value) }
+                else { [IO.File]::Move($temp,$configPath) }
+            } finally { if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) } }
+            $form.DialogResult = 'OK'
+            $form.Close()
+        } catch {
+            $hint.Text = '保存失败。' + $_.Exception.GetBaseException().GetType().Name
+        }
+    })
+    try { return ($form.ShowDialog() -eq 'OK') } finally { $form.Dispose() }
+}
+
+if ($MyInvocation.InvocationName -eq '.') { return }
+if ($Mode -eq 'Setup' -and !(Show-Settings)) { exit }
+if (Test-Path -LiteralPath $configPath) {
+    $savedConfig = Import-Clixml -LiteralPath $configPath
+    if ($savedConfig.PSObject.Properties['Networks']) { $campusProfiles = @($savedConfig.Networks) }
+}
+if ($Mode -eq 'Check') {
+    $nic = Get-CampusAdapter
+    if (!$nic) { '目标校园网未连接'; exit 1 }
+    Get-CampusState
+    exit
+}
+try {
+    $attempts = if ($Mode -eq 'Run') { 24 } else { 2 }
+    $message = Invoke-CampusLogin $attempts
+} catch { $message = '读取本机配置或认证状态失败，请重新打开设置。' }
+[IO.Directory]::CreateDirectory($stateDir) | Out-Null
+[IO.File]::WriteAllText((Join-Path $stateDir 'status.txt'), ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '  ' + $message))
+if ($Mode -eq 'Setup') { [void][Windows.Forms.MessageBox]::Show($message,'校园网自动登录') }

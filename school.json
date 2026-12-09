@@ -1,0 +1,7 @@
+{
+  "portal": "http://192.168.0.252",
+  "programIndex": "U1SbEn1679583919",
+  "networks": ["FYLG-WIFI"],
+  "controller": {"network": "7#SS-WiFi", "ip": "172.16.10.254", "name": "SR8804"},
+  "providers": {"办公网": "", "中国移动": "@cmcc", "中国联通": "@unicom", "中国电信": "@telecom"}
+}

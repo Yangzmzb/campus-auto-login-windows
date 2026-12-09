@@ -1,0 +1,46 @@
+﻿$ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/../CampusLogin.ps1"
+$configPath = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString() + '.xml')
+$secret = ConvertTo-SecureString 'sample +&%#' -AsPlainText -Force
+$credential = New-Object Management.Automation.PSCredential('demo',$secret)
+$demo = [pscustomobject]@{ Provider='中国电信'; Credential=$credential }
+$demo | Export-Clixml $configPath
+try {
+    $nicStub = [pscustomobject]@{IP='172.17.99.10';Mac='001122334455'}
+    function Get-AccessController { @{Name='test-ac';IP='172.16.8.1'} }
+    foreach ($name in $providers.Keys) {
+        $demo.Provider = $name
+        $fields = Get-LoginFields $demo $nicStub (Get-AccessController)
+        if ($fields.wlan_ac_name -ne 'test-ac' -or $fields.wlan_ac_ip -ne '172.16.8.1' -or $fields.user_account -cne ('demo' + $providers[$name]) -or $fields.wlan_user_ip -ne $nicStub.IP -or $fields.wlan_user_mac -ne $nicStub.Mac) {throw 'provider or adapter mismatch'}
+    }
+    function Read-Direct($Address) {
+        if (!$Address.StartsWith('http://192.168.0.252:801/eportal/portal/login?') -or !$Address.Contains('user_password=sample%20%2B%26%25%23')) {throw 'request encoding'}
+        ' dr1003({"result":1});'
+    }
+    if ((Get-PortalResult ':801/eportal/portal/login' $fields).result -ne 1){throw 'response parse'}
+    function Get-CampusAdapter { $nicStub }
+    function Start-Sleep { param($Seconds) }
+    function Get-CampusState {
+        if ($states.Count) { return $states.Dequeue() }
+        $mockState
+    }
+    $states=[Collections.Queue]::new()
+    function Get-PortalResult($Path,$Fields) { $script:sent++; if ($Path -ne ':801/eportal/portal/login') {throw 'bad route'}; @{result=$mockResult;ret_code=$mockCode} }
+    $sent=0
+    $mockState='Online'
+    if ((Invoke-CampusLogin 1) -notlike '*跳过*' -or $sent -ne 0){throw 'online replay'}
+    $mockState='LoginNeeded'
+    $states.Enqueue('LoginNeeded')
+    $states.Enqueue('Online')
+    if ((Invoke-CampusLogin 1) -notlike '*跳过*' -or $sent -ne 0){throw 'Network recovered during startup, expected no submission'}
+    $mockResult=1
+    if ((Invoke-CampusLogin 1) -notlike '*成功*' -or $sent -ne 1){throw 'submission'}
+    $mockCode=1
+    $mockResult=0
+    if ((Invoke-CampusLogin 3) -notlike '*未通过*' -or $sent -ne 2){throw 'repeated rejection'}
+    $mockCode=2
+    if ((Invoke-CampusLogin 3) -notlike '*已经在线*' -or $sent -ne 3){throw 'ret_code=2: expected already online'}
+    function Get-CampusAdapter {}
+    if ((Invoke-CampusLogin 1) -notlike '*未检测到*' -or $sent -ne 3){throw 'other network'}
+    'PASS: provider choices, dynamic adapter, JSONP, encoding, online skip, accepted login, rejection, network guard.'
+} finally { Remove-Item -LiteralPath $configPath }
