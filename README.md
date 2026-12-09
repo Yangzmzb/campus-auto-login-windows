@@ -5,7 +5,7 @@ Windows 10 / 11 的校园网登录工具，适配阜理工 Dr.COM 网页认证�
 ## 安装
 
 1. 在 GitHub Releases 下载 `campus-auto-login-windows.zip`。也可以从仓库的 **Code → Download ZIP** 下载源码包。
-2. 解压整个 ZIP，双击 `Install.cmd`。安装使用系统自带的 Windows PowerShell 5.1，普通用户权限即可。
+2. 解压整个 ZIP，双击 `Install.cmd`。安装使用系统自带的 Windows PowerShell 5.1，普通用户权限即可。如果安装时提示权限不足，可在开始菜单右键点击 **Windows PowerShell**，选择 **以管理员身份运行**，进入解压目录后执行 `.\Install.cmd`。
 3. 输入自己的校园网账号和密码，选择平时网页登录使用的运营商。**校园 Wi-Fi 名称**默认只填 `FYLG-WIFI`。其他共用学校认证门户的网络（例如 `7#SS-WiFi`）可自行添加，每行一个，也可删除。
 4. 点 **保存并检查联网** 查看本次结果。以后登录 Windows 时会自动运行。
 
