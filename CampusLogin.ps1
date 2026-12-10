@@ -110,9 +110,21 @@ function Get-LoginFields($Settings, $Adapter, $Controller) {
     }
 }
 
+function Get-PortalFailureDetail([Exception]$Exception) {
+    while ($Exception -and $Exception -isnot [Net.WebException]) { $Exception = $Exception.InnerException }
+    if (!$Exception) { return '学校认证服务器返回了无法识别的响应。' }
+    if ($Exception.Status -eq [Net.WebExceptionStatus]::Timeout) { return '学校认证服务器连接超时。' }
+    if ($Exception.Response -is [Net.HttpWebResponse]) {
+        return '学校认证服务器返回 HTTP ' + [int]$Exception.Response.StatusCode + '。'
+    }
+    '连接学校认证服务器失败（' + $Exception.Status + '）。'
+}
+
 function Invoke-CampusLogin([int]$Attempts, [string]$ExpectedConnection) {
     if (!(Test-Path -LiteralPath $configPath)) { return '等待首次设置账号。' }
+    $portalFailure = $null
     for ($i = 0; $i -lt $Attempts; $i++) {
+        $portalFailure = $null
         try {
             $nic = Get-CampusAdapter
             if ($nic) {
@@ -127,22 +139,45 @@ function Invoke-CampusLogin([int]$Attempts, [string]$ExpectedConnection) {
                     break
                 }
             }
-        } catch { $nic = $null }
+        } catch {
+            $nic = $null
+            $portalFailure = Get-PortalFailureDetail $_.Exception
+        }
         if ($i + 1 -lt $Attempts) { Start-Sleep -Seconds 4 }
     }
-    if (!$nic) { return '未检测到目标校园网或认证页暂不可用。' }
+    if (!$nic) {
+        $connection = Get-CampusConnection
+        if ($connection -and (!$ExpectedConnection -or $connection.Key -ceq $ExpectedConnection)) {
+            if (!$portalFailure) { $portalFailure = '无法确认学校认证页面。' }
+            return '认证未通过：' + $portalFailure
+        }
+        return '未检测到目标校园网。'
+    }
     $settings = Import-Clixml -LiteralPath $configPath
     $controller = Get-AccessController $nic
     if ((Get-CampusConnection).Key -cne $nic.Key) { return '检测到切网，已跳过本次认证。' }
     $fields = Get-LoginFields $settings $nic $controller
     try {
         $answer = Get-PortalResult ':801/eportal/portal/login' $fields
-    } catch { return '已尝试提交，未收到可确认的登录结果。' }
+    } catch { return '认证未通过：' + (Get-PortalFailureDetail $_.Exception) }
     if ([string]$answer.result -in '1','ok') { return '校园网认证成功。' }
     if ([string]$answer.ret_code -eq '2') { return '学校认证系统提示：终端 IP 已经在线。' }
     $code = [string]$answer.ret_code
     if ($code -notmatch '^\d{1,8}$') { $code = '未知' }
-    "认证未通过（返回码 $code）。请核对账号、密码和运营商。"
+    $reason = switch ($code) {
+        { $_ -in '1','4' } { '学校拒绝认证，请核对账号、密码和运营商，或打开认证页查看详细提示' }
+        '3' { '学校认证系统繁忙' }
+        '5' { '认证服务器发起身份验证失败' }
+        '6' { '认证服务器发起身份验证超时' }
+        '7' { '学校 RADIUS 认证失败' }
+        '8' { '学校 RADIUS 认证超时' }
+        '9' { '学校 RADIUS 下线失败' }
+        '10' { '学校 RADIUS 下线超时' }
+        '11' { '学校认证系统发生其他错误' }
+        '998' { '学校认证服务器提示登录参数不完整' }
+        default { '学校认证服务器返回错误，请打开认证页查看' }
+    }
+    "认证未通过：$reason（返回码 $code）。"
 }
 
 function Invoke-CampusCheck([int]$Attempts, [string]$ExpectedConnection) {
@@ -153,7 +188,7 @@ function Invoke-CampusCheck([int]$Attempts, [string]$ExpectedConnection) {
         catch [Threading.AbandonedMutexException] { $locked = $true }
         if (!$locked) { return '正在检查校园网，请稍候。' }
         try { $message = Invoke-CampusLogin $Attempts $ExpectedConnection }
-        catch { $message = '读取本机配置或认证状态失败，请重新打开设置。' }
+        catch { $message = '认证未通过：读取本机配置或认证状态失败，请重新打开设置。' }
         if ([IO.Directory]::Exists($stateDir)) {
             [IO.File]::WriteAllText((Join-Path $stateDir 'status.txt'), ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '  ' + $message))
         }
@@ -180,6 +215,7 @@ function Watch-CampusNetwork {
     $source = 'FYLG.CampusLogin.Power'
     $mutex = [Threading.Mutex]::new($false,'Local\FYLG.CampusLogin.Watch')
     $locked = $false
+    $notification = $null
     try {
         try { $locked = $mutex.WaitOne(0) }
         catch [Threading.AbandonedMutexException] { $locked = $true }
@@ -206,12 +242,27 @@ function Watch-CampusNetwork {
                 }
             } catch { Write-Verbose 'Campus network state temporarily unavailable.' }
             if ($connection -and ($resumed -or $connection.Key -cne $previous)) {
-                Invoke-CampusCheck -Attempts 6 -ExpectedConnection $connection.Key | Out-Null
+                $message = Invoke-CampusCheck -Attempts 6 -ExpectedConnection $connection.Key
+                if ($message -like '认证未通过*') {
+                    try {
+                        if (!$notification) {
+                            Add-Type -AssemblyName System.Windows.Forms
+                            Add-Type -AssemblyName System.Drawing
+                            $notification = New-Object Windows.Forms.NotifyIcon
+                            $notification.Icon = [Drawing.SystemIcons]::Warning
+                            $notification.Text = '阜理工校园网自动连接'
+                        }
+                        $notification.Visible = $true
+                        $notification.ShowBalloonTip(8000,'校园网自动登录失败',$message,'Warning')
+                    } catch { Write-Verbose 'Windows notification could not be displayed.' }
+                }
             }
             $previous = $connection.Key
             $resumed = Wait-CampusResume $source
+            if ($notification) { $notification.Visible = $false }
         }
     } finally {
+        if ($notification) { $notification.Dispose() }
         if ($locked) {
             Unregister-Event -SourceIdentifier $source -ErrorAction SilentlyContinue
             Remove-Event -SourceIdentifier $source -ErrorAction SilentlyContinue
@@ -328,3 +379,4 @@ if ($Mode -eq 'Check') {
 $attempts = if ($Mode -eq 'Run') { 24 } else { 2 }
 $message = Invoke-CampusCheck $attempts
 if ($Mode -eq 'Setup') { [void][Windows.Forms.MessageBox]::Show($message,'校园网自动登录') }
+else { $message }

@@ -26,7 +26,12 @@ try {
         $mockState
     }
     $states=[Collections.Queue]::new()
-    function Get-PortalResult($Path,$Fields) { $script:sent++; if ($Path -ne ':801/eportal/portal/login') {throw 'bad route'}; @{result=$mockResult;ret_code=$mockCode} }
+    function Get-PortalResult($Path,$Fields) {
+        $script:sent++
+        if ($Path -ne ':801/eportal/portal/login') {throw 'bad route'}
+        if ($mockTimeout) { throw [Net.WebException]::new('test-password-in-url',[Net.WebExceptionStatus]::Timeout) }
+        @{result=$mockResult;ret_code=$mockCode;msg='test-password-in-url'}
+    }
     $sent=0
     $mockState='Online'
     if ((Invoke-CampusLogin 1) -notlike '*跳过*' -or $sent -ne 0){throw 'online replay'}
@@ -46,5 +51,13 @@ try {
     if ((Invoke-CampusLogin 1 'campus') -notlike '*切网*' -or $sent -ne 3){throw 'network changed before submission'}
     function Get-CampusAdapter {}
     if ((Invoke-CampusLogin 1) -notlike '*未检测到*' -or $sent -ne 3){throw 'other network'}
+    function Get-CampusAdapter { $nicStub }
+    function Get-CampusConnection { $nicStub }
+    $mockCode=3
+    $reason = Invoke-CampusLogin 1 'campus'
+    if ($reason -notlike '*系统繁忙*返回码 3*' -or $reason -like '*test-password-in-url*'){throw 'unexpected portal failure detail'}
+    $mockTimeout=$true
+    $reason = Invoke-CampusLogin 1 'campus'
+    if ($reason -notlike '*连接超时*' -or $reason -like '*test-password-in-url*'){throw 'unexpected timeout detail'}
     'PASS: provider choices, dynamic adapter, JSONP, encoding, online skip, accepted login, rejection, network guard.'
 } finally { Remove-Item -LiteralPath $configPath }

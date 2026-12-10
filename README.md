@@ -6,7 +6,7 @@
 
 ## 安装
 
-1. 从 [GitHub Releases](https://github.com/Yangzmzb/campus-auto-login-windows/releases/latest) 下载并解压 `campus-auto-login-windows-reconnect.zip`。
+1. 从 [GitHub Releases](https://github.com/Yangzmzb/campus-auto-login-windows/releases/latest) 下载并完整解压 Windows 安装 ZIP。
 2. 解压整个 ZIP，双击 `Install.cmd`。安装使用系统自带的 Windows PowerShell 5.1，普通用户权限即可。如果安装时提示权限不足，可在开始菜单右键点击 **Windows PowerShell**，选择 **以管理员身份运行**，进入解压目录后执行 `.\Install.cmd`。
 3. 输入自己的校园网账号和密码，选择平时网页登录使用的运营商。**校园 Wi-Fi 名称**默认只填 `FYLG-WIFI`。其他共用学校认证门户的网络（例如 `7#SS-WiFi`）可自行添加，每行一个，也可删除。
 4. 点 **保存并检查联网** 查看本次结果。下次登录 Windows 时，后台自动重连会启动。
@@ -16,7 +16,7 @@
 ## 修改设置和卸载
 
 - **更换账号、密码、运营商或 Wi-Fi**　在 Windows 开始菜单里搜索「设置校园网账号」。使用原账号时，可留空密码沿用已保存的密码。
-- **查看连接结果**　在资源管理器地址栏输入 `%LOCALAPPDATA%\CampusLogin-DrCOM\status.txt`，可查看最近一次执行时间和结果。返回码 2 表示学校认证系统认为当前终端 IP 已经在线。
+- **查看连接结果**　后台认证失败时会显示 Windows 通知。在资源管理器地址栏输入 `%LOCALAPPDATA%\CampusLogin-DrCOM\status.txt`，也能查看最近一次执行时间、结果和可用的返回码。返回码 2 表示学校认证系统认为当前终端 IP 已经在线。
 - **暂停自启**　在任务管理器的「启动应用」中禁用「校园网自动登录」，下次登录 Windows 时生效。需要恢复时可在同一位置启用。
 - **更新**　解压新版后重新运行 `Install.cmd`。已有账号、密码和 Wi-Fi 列表可继续使用。
 - **卸载**　双击解压目录中的 `Uninstall.cmd` 并确认，即可删除程序、启动项、本机账号和配置。
