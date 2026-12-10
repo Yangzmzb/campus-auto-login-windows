@@ -13,6 +13,7 @@ $shell = New-Object -ComObject WScript.Shell
 foreach ($file in (Get-ChildItem $startup,$menu -Filter '*.lnk')) {
     $link = $shell.CreateShortcut($file.FullName)
     if ($link.TargetPath -ne (Join-Path $PSHOME 'powershell.exe') -or !$link.Arguments.Contains((Join-Path $install 'CampusLogin.ps1'))) {throw 'Invalid shortcut'}
+    if ($file.DirectoryName -eq $startup -and $link.Arguments -notmatch '^-WindowStyle Hidden .+ -Mode Watch$') {throw 'Startup should run the watcher'}
 }
 if (!(Test-Path (Join-Path $startup '校园网自动登录.lnk')) -or !(Test-Path (Join-Path $menu '设置校园网账号.lnk'))) {throw 'Missing shortcuts'}
 Set-CampusInstallation $source $install $startup $menu Uninstall

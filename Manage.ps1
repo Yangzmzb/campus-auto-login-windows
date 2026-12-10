@@ -7,7 +7,7 @@ function Set-CampusInstallation($Source, $InstallDir, $StartupDir, $MenuDir, $Ac
     $shell = New-Object -ComObject WScript.Shell
     $exe = Join-Path $PSHOME 'powershell.exe'
     $links = [ordered]@{}
-    $links[(Join-Path $StartupDir '校园网自动登录.lnk')] = 'Run'
+    $links[(Join-Path $StartupDir '校园网自动登录.lnk')] = 'Watch'
     $links[(Join-Path $MenuDir '设置校园网账号.lnk')] = 'Setup'
     foreach ($path in $links.Keys) {
         if (Test-Path -LiteralPath $path) {
@@ -28,6 +28,7 @@ function Set-CampusInstallation($Source, $InstallDir, $StartupDir, $MenuDir, $Ac
             $link = $shell.CreateShortcut($path)
             $link.TargetPath = $exe
             $link.Arguments = '-NoProfile -STA -File "' + $app + '" -Mode ' + $links[$path]
+            if ($links[$path] -eq 'Watch') { $link.Arguments = '-WindowStyle Hidden ' + $link.Arguments }
             $link.WorkingDirectory = $InstallDir
             $link.WindowStyle = 7
             $link.Save()

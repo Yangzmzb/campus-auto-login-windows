@@ -6,7 +6,7 @@ $credential = New-Object Management.Automation.PSCredential('demo',$secret)
 $demo = [pscustomobject]@{ Provider='中国电信'; Credential=$credential }
 $demo | Export-Clixml $configPath
 try {
-    $nicStub = [pscustomobject]@{IP='172.17.99.10';Mac='001122334455'}
+    $nicStub = [pscustomobject]@{IP='172.17.99.10';Mac='001122334455';Key='campus'}
     function Get-AccessController { @{Name='test-ac';IP='172.16.8.1'} }
     foreach ($name in $providers.Keys) {
         $demo.Provider = $name
@@ -19,6 +19,7 @@ try {
     }
     if ((Get-PortalResult ':801/eportal/portal/login' $fields).result -ne 1){throw 'response parse'}
     function Get-CampusAdapter { $nicStub }
+    function Get-CampusConnection { $nicStub }
     function Start-Sleep { param($Seconds) }
     function Get-CampusState {
         if ($states.Count) { return $states.Dequeue() }
@@ -40,6 +41,9 @@ try {
     if ((Invoke-CampusLogin 3) -notlike '*未通过*' -or $sent -ne 2){throw 'repeated rejection'}
     $mockCode=2
     if ((Invoke-CampusLogin 3) -notlike '*已经在线*' -or $sent -ne 3){throw 'ret_code=2: expected already online'}
+    if ((Invoke-CampusLogin 1 'prior-network') -notlike '*切网*' -or $sent -ne 3){throw 'stale watcher trigger'}
+    function Get-CampusConnection { }
+    if ((Invoke-CampusLogin 1 'campus') -notlike '*切网*' -or $sent -ne 3){throw 'network changed before submission'}
     function Get-CampusAdapter {}
     if ((Invoke-CampusLogin 1) -notlike '*未检测到*' -or $sent -ne 3){throw 'other network'}
     'PASS: provider choices, dynamic adapter, JSONP, encoding, online skip, accepted login, rejection, network guard.'

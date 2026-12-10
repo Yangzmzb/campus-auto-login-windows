@@ -1,4 +1,4 @@
-﻿param([ValidateSet('Run','Setup','Check')][string]$Mode = 'Setup')
+﻿param([ValidateSet('Run','Setup','Check','Watch')][string]$Mode = 'Setup')
 $ErrorActionPreference = 'Stop'
 # A launcher may pass module paths from a different PowerShell edition.
 $env:PSModulePath = [IO.Path]::Combine($PSHOME,'Modules') + ';' + $env:PSModulePath
@@ -10,7 +10,7 @@ $configPath = Join-Path $stateDir 'account.xml'
 $providers = [ordered]@{}
 foreach ($item in $school.providers.PSObject.Properties) { $providers[$item.Name] = [string]$item.Value }
 
-function Get-CampusAdapter {
+function Get-CampusConnection {
     $route = @(Find-NetRoute -RemoteIPAddress ([uri]$portal).Host -ErrorAction SilentlyContinue |
         Where-Object { $_.IPAddress } | Select-Object -First 1)
     if (!$route.Count) { return }
@@ -18,15 +18,21 @@ function Get-CampusAdapter {
     $profile = Get-NetConnectionProfile -InterfaceIndex $index -ErrorAction SilentlyContinue
     if ($profile.Name -cnotin $campusProfiles) { return }
     $ip = $route[0].IPAddress
-    $encodedIP = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($ip))
+    $mac = (Get-NetAdapter -InterfaceIndex $index).MacAddress -replace '[-:]',''
+    if ($mac -match '^[0-9A-Fa-f]{12}$') {
+        [pscustomobject]@{ IP=$ip; Mac=$mac; Profile=$profile.Name; Key="$index/$ip/$mac/$($profile.Name)" }
+    }
+}
+
+function Get-CampusAdapter {
+    $connection = Get-CampusConnection
+    if (!$connection) { return }
+    $encodedIP = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($connection.IP))
     $config = Get-PortalResult ':801/eportal/portal/page/loadConfig' @{
         wlan_user_ip=$encodedIP; wlan_vlan_id=0; wlan_ac_ip=''
     }
     if ($config.data.program_index -cne $school.programIndex -or [string]$config.data.login_method -ne '1') { return }
-    $mac = (Get-NetAdapter -InterfaceIndex $index).MacAddress -replace '[-:]',''
-    if ($mac -match '^[0-9A-Fa-f]{12}$') {
-        [pscustomobject]@{ IP=$ip; Mac=$mac; Profile=$profile.Name }
-    }
+    $connection
 }
 
 function Read-Direct([string]$Address) {
@@ -104,17 +110,19 @@ function Get-LoginFields($Settings, $Adapter, $Controller) {
     }
 }
 
-function Invoke-CampusLogin([int]$Attempts) {
+function Invoke-CampusLogin([int]$Attempts, [string]$ExpectedConnection) {
     if (!(Test-Path -LiteralPath $configPath)) { return '等待首次设置账号。' }
     for ($i = 0; $i -lt $Attempts; $i++) {
         try {
             $nic = Get-CampusAdapter
             if ($nic) {
+                if ($ExpectedConnection -and $nic.Key -cne $ExpectedConnection) { return '检测到切网，已跳过本次认证。' }
                 if ((Get-CampusState) -eq 'Online') { return '已联网，已跳过登录。' }
                 # During sign-in Windows may acquire an address before Internet access settles.
                 Start-Sleep -Seconds 4
                 $nic = Get-CampusAdapter
                 if ($nic) {
+                    if ($ExpectedConnection -and $nic.Key -cne $ExpectedConnection) { return '检测到切网，已跳过本次认证。' }
                     if ((Get-CampusState) -eq 'Online') { return '已联网，已跳过登录。' }
                     break
                 }
@@ -125,6 +133,7 @@ function Invoke-CampusLogin([int]$Attempts) {
     if (!$nic) { return '未检测到目标校园网或认证页暂不可用。' }
     $settings = Import-Clixml -LiteralPath $configPath
     $controller = Get-AccessController $nic
+    if ((Get-CampusConnection).Key -cne $nic.Key) { return '检测到切网，已跳过本次认证。' }
     $fields = Get-LoginFields $settings $nic $controller
     try {
         $answer = Get-PortalResult ':801/eportal/portal/login' $fields
@@ -134,6 +143,82 @@ function Invoke-CampusLogin([int]$Attempts) {
     $code = [string]$answer.ret_code
     if ($code -notmatch '^\d{1,8}$') { $code = '未知' }
     "认证未通过（返回码 $code）。请核对账号、密码和运营商。"
+}
+
+function Invoke-CampusCheck([int]$Attempts, [string]$ExpectedConnection) {
+    $mutex = [Threading.Mutex]::new($false,'Local\FYLG.CampusLogin.Check')
+    $locked = $false
+    try {
+        try { $locked = $mutex.WaitOne(0) }
+        catch [Threading.AbandonedMutexException] { $locked = $true }
+        if (!$locked) { return '正在检查校园网，请稍候。' }
+        try { $message = Invoke-CampusLogin $Attempts $ExpectedConnection }
+        catch { $message = '读取本机配置或认证状态失败，请重新打开设置。' }
+        if ([IO.Directory]::Exists($stateDir)) {
+            [IO.File]::WriteAllText((Join-Path $stateDir 'status.txt'), ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '  ' + $message))
+        }
+        $message
+    } finally {
+        if ($locked) { $mutex.ReleaseMutex() }
+        $mutex.Dispose()
+    }
+}
+
+function Wait-CampusResume([string]$Source) {
+    $started = [DateTime]::UtcNow
+    $event = Wait-Event -SourceIdentifier $Source -Timeout 15
+    $resumed = ([DateTime]::UtcNow - $started).TotalSeconds -gt 20
+    while ($event) {
+        if ($event.SourceEventArgs.Mode -eq 'Resume') { $resumed = $true }
+        Remove-Event -EventIdentifier $event.EventIdentifier
+        $event = Get-Event -SourceIdentifier $Source -ErrorAction SilentlyContinue | Select-Object -First 1
+    }
+    $resumed
+}
+
+function Watch-CampusNetwork {
+    $source = 'FYLG.CampusLogin.Power'
+    $mutex = [Threading.Mutex]::new($false,'Local\FYLG.CampusLogin.Watch')
+    $locked = $false
+    try {
+        try { $locked = $mutex.WaitOne(0) }
+        catch [Threading.AbandonedMutexException] { $locked = $true }
+        if (!$locked) { return }
+        try { Register-ObjectEvent -InputObject ([Microsoft.Win32.SystemEvents]) -EventName PowerModeChanged -SourceIdentifier $source }
+        catch { Write-Verbose 'Windows power events unavailable. Using periodic network checks.' }
+        $resumed = $false
+        $previous = $null
+        $configStamp = $null
+        while (Test-Path -LiteralPath $PSCommandPath) {
+            $connection = $null
+            try {
+                $file = Get-Item -LiteralPath $configPath -ErrorAction SilentlyContinue
+                if (!$file) { $configStamp = $null }
+                else {
+                    if ($file.LastWriteTimeUtc -ne $configStamp) {
+                        $saved = Import-Clixml -LiteralPath $configPath
+                        $campusProfiles = @($school.networks)
+                        if ($saved.PSObject.Properties['Networks']) { $campusProfiles = @($saved.Networks) }
+                        $configStamp = $file.LastWriteTimeUtc
+                        $previous = $null
+                    }
+                    $connection = Get-CampusConnection
+                }
+            } catch { Write-Verbose 'Campus network state temporarily unavailable.' }
+            if ($connection -and ($resumed -or $connection.Key -cne $previous)) {
+                Invoke-CampusCheck -Attempts 6 -ExpectedConnection $connection.Key | Out-Null
+            }
+            $previous = $connection.Key
+            $resumed = Wait-CampusResume $source
+        }
+    } finally {
+        if ($locked) {
+            Unregister-Event -SourceIdentifier $source -ErrorAction SilentlyContinue
+            Remove-Event -SourceIdentifier $source -ErrorAction SilentlyContinue
+            $mutex.ReleaseMutex()
+        }
+        $mutex.Dispose()
+    }
 }
 
 function Show-Settings {
@@ -228,6 +313,7 @@ function Show-Settings {
 }
 
 if ($MyInvocation.InvocationName -eq '.') { return }
+if ($Mode -eq 'Watch') { Watch-CampusNetwork; exit }
 if ($Mode -eq 'Setup' -and !(Show-Settings)) { exit }
 if (Test-Path -LiteralPath $configPath) {
     $savedConfig = Import-Clixml -LiteralPath $configPath
@@ -239,10 +325,6 @@ if ($Mode -eq 'Check') {
     Get-CampusState
     exit
 }
-try {
-    $attempts = if ($Mode -eq 'Run') { 24 } else { 2 }
-    $message = Invoke-CampusLogin $attempts
-} catch { $message = '读取本机配置或认证状态失败，请重新打开设置。' }
-[IO.Directory]::CreateDirectory($stateDir) | Out-Null
-[IO.File]::WriteAllText((Join-Path $stateDir 'status.txt'), ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '  ' + $message))
+$attempts = if ($Mode -eq 'Run') { 24 } else { 2 }
+$message = Invoke-CampusCheck $attempts
 if ($Mode -eq 'Setup') { [void][Windows.Forms.MessageBox]::Show($message,'校园网自动登录') }
