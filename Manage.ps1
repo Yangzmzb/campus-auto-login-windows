@@ -34,14 +34,22 @@ function Set-CampusInstallation($Source, $InstallDir, $StartupDir, $MenuDir, $Ac
             $link.Save()
         }
     } else {
-        foreach ($path in $links.Keys) { if ([IO.File]::Exists($path)) { [IO.File]::Delete($path) } }
-        foreach ($name in 'CampusLogin.ps1','school.json','account.xml','status.txt') {
-            [IO.File]::Delete((Join-Path $InstallDir $name))
+        $remaining = @()
+        $files = @($links.Keys) + @('CampusLogin.ps1','school.json','account.xml','status.txt' | ForEach-Object { Join-Path $InstallDir $_ })
+        foreach ($path in $files) {
+            try { [IO.File]::Delete($path) }
+            catch [IO.DirectoryNotFoundException] { }
+            catch { $remaining += $path }
         }
         foreach ($dir in $MenuDir,$InstallDir) {
-            if ([IO.Directory]::Exists($dir) -and [IO.Directory]::GetFileSystemEntries($dir).Count -eq 0) {
-                [IO.Directory]::Delete($dir)
-            }
+            try {
+                if ([IO.Directory]::Exists($dir) -and [IO.Directory]::GetFileSystemEntries($dir).Count -eq 0) {
+                    [IO.Directory]::Delete($dir)
+                }
+            } catch { $remaining += $dir }
+        }
+        if ($remaining.Count) {
+            throw ("有项目暂时无法删除。请关闭正在使用它们的程序，再运行 Uninstall.cmd。 " + ($remaining -join '、'))
         }
     }
 }

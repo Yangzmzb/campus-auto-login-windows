@@ -1,5 +1,12 @@
 ﻿$ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/../CampusLogin.ps1"
+$mutexPrefix = 'Local\FYLG.CampusLogin.Test.' + [guid]::NewGuid().ToString('N')
+$eventSource = $mutexPrefix + '.Power'
+foreach ($powerMode in 'Suspend','Resume') {
+    $powerArgs = [Microsoft.Win32.PowerModeChangedEventArgs]::new($powerMode)
+    New-Event -SourceIdentifier $eventSource -EventArguments @($null,$powerArgs) | Out-Null
+    if ((Wait-CampusResume $eventSource) -ne ($powerMode -eq 'Resume')) { throw 'Only Windows resume should trigger a recheck' }
+}
 $configPath = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString() + '.xml')
 $network = [pscustomobject]@{ Key='campus-1' }
 $other = [pscustomobject]@{ Key='campus-2' }

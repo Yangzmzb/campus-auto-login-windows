@@ -7,6 +7,7 @@ $portal = $school.portal
 $campusProfiles = @($school.networks)
 $stateDir = Join-Path $env:LOCALAPPDATA 'CampusLogin-DrCOM'
 $configPath = Join-Path $stateDir 'account.xml'
+$mutexPrefix = 'Local\FYLG.CampusLogin'
 $providers = [ordered]@{}
 foreach ($item in $school.providers.PSObject.Properties) { $providers[$item.Name] = [string]$item.Value }
 
@@ -31,7 +32,9 @@ function Get-CampusAdapter {
     $config = Get-PortalResult ':801/eportal/portal/page/loadConfig' @{
         wlan_user_ip=$encodedIP; wlan_vlan_id=0; wlan_ac_ip=''
     }
-    if ($config.data.program_index -cne $school.programIndex -or [string]$config.data.login_method -ne '1') { return }
+    if ($config.data.program_index -cne $school.programIndex -or [string]$config.data.login_method -ne '1') {
+        throw [NotSupportedException]::new('Campus portal profile mismatch')
+    }
     $connection
 }
 
@@ -71,30 +74,33 @@ function Get-CampusState {
     'LoginNeeded'
 }
 
-function Get-AccessController($Adapter) {
-    # The portal reads the controller from its redirect URL. Without one its defaults are empty.
-    $controller = @{IP=''; Name=''}
-    if ($Adapter.Profile -ceq $school.controller.network) {
-        $controller = @{IP=$school.controller.ip; Name=$school.controller.name}
-    }
+function Get-ConnectivityRedirect {
     $probe = [Net.HttpWebRequest]::Create('http://www.msftconnecttest.com/connecttest.txt')
     $probe.Proxy = $null
     $probe.AllowAutoRedirect = $false
     $probe.Timeout = 4000
     try {
         $response = $probe.GetResponse()
-        try { $location = $response.Headers['Location'] } finally { $response.Dispose() }
-        if ($location) {
-            $url = [uri]$location
-            if ($url.IsAbsoluteUri -and $url.GetLeftPart([UriPartial]::Authority) -eq $portal -and $url.AbsolutePath -eq '/a79.htm') {
-                Add-Type -AssemblyName System.Web
-                $query = [Web.HttpUtility]::ParseQueryString($url.Query)
-                if (!$query['wlanuserip'] -or $query['wlanuserip'] -eq $Adapter.IP) {
-                    $controller = @{IP=[string]$query['wlanacip']; Name=[string]$query['wlanacname']}
-                }
-            }
-        }
+        try { $response.Headers['Location'] } finally { $response.Dispose() }
     } catch [Net.WebException] { }
+}
+
+function Get-AccessController($Adapter) {
+    # Controller parameters are sent by the school portal in its redirect.
+    $controller = @{IP=''; Name=''}
+    if ($Adapter.Profile -ceq $school.controller.network) {
+        $controller = @{IP=$school.controller.ip; Name=$school.controller.name}
+    }
+    $url = $null
+    $location = Get-ConnectivityRedirect
+    if ([uri]::TryCreate([string]$location,[UriKind]::Absolute,[ref]$url) -and
+        $url.GetLeftPart([UriPartial]::Authority) -eq $portal -and $url.AbsolutePath -eq '/a79.htm') {
+        Add-Type -AssemblyName System.Web
+        $query = [Web.HttpUtility]::ParseQueryString($url.Query)
+        if (!$query['wlanuserip'] -or $query['wlanuserip'] -eq $Adapter.IP) {
+            $controller = @{IP=[string]$query['wlanacip']; Name=[string]$query['wlanacname']}
+        }
+    }
     return $controller
 }
 
@@ -111,7 +117,12 @@ function Get-LoginFields($Settings, $Adapter, $Controller) {
 }
 
 function Get-PortalFailureDetail([Exception]$Exception) {
-    while ($Exception -and $Exception -isnot [Net.WebException]) { $Exception = $Exception.InnerException }
+    while ($Exception -and $Exception -isnot [Net.WebException]) {
+        if ($Exception -is [NotSupportedException] -and $Exception.Message -ceq 'Campus portal profile mismatch') {
+            return '学校认证门户标识或登录方式与预期不符，请打开校园网认证页确认。'
+        }
+        $Exception = $Exception.InnerException
+    }
     if (!$Exception) { return '学校认证服务器返回了无法识别的响应。' }
     if ($Exception.Status -eq [Net.WebExceptionStatus]::Timeout) { return '学校认证服务器连接超时。' }
     if ($Exception.Response -is [Net.HttpWebResponse]) {
@@ -181,16 +192,19 @@ function Invoke-CampusLogin([int]$Attempts, [string]$ExpectedConnection) {
 }
 
 function Invoke-CampusCheck([int]$Attempts, [string]$ExpectedConnection) {
-    $mutex = [Threading.Mutex]::new($false,'Local\FYLG.CampusLogin.Check')
+    $mutex = [Threading.Mutex]::new($false,$mutexPrefix + '.Check')
     $locked = $false
     try {
         try { $locked = $mutex.WaitOne(0) }
         catch [Threading.AbandonedMutexException] { $locked = $true }
-        if (!$locked) { return '正在检查校园网，请稍候。' }
+        if (!$locked) { return '另一处校园网检查正在进行，本次已跳过。' }
         try { $message = Invoke-CampusLogin $Attempts $ExpectedConnection }
         catch { $message = '认证未通过：读取本机配置或认证状态失败，请重新打开设置。' }
-        if ([IO.Directory]::Exists($stateDir)) {
-            [IO.File]::WriteAllText((Join-Path $stateDir 'status.txt'), ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '  ' + $message))
+        if ([IO.Directory]::Exists($stateDir) -and (Test-Path -LiteralPath $PSCommandPath)) {
+            try {
+                $line = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '  ' + $message
+                [IO.File]::WriteAllText((Join-Path $stateDir 'status.txt'), $line, [Text.UTF8Encoding]::new($true))
+            } catch { Write-Verbose 'Could not write the campus network status file.' }
         }
         $message
     } finally {
@@ -200,9 +214,8 @@ function Invoke-CampusCheck([int]$Attempts, [string]$ExpectedConnection) {
 }
 
 function Wait-CampusResume([string]$Source) {
-    $started = [DateTime]::UtcNow
     $event = Wait-Event -SourceIdentifier $Source -Timeout 15
-    $resumed = ([DateTime]::UtcNow - $started).TotalSeconds -gt 20
+    $resumed = $false
     while ($event) {
         if ($event.SourceEventArgs.Mode -eq 'Resume') { $resumed = $true }
         Remove-Event -EventIdentifier $event.EventIdentifier
@@ -213,7 +226,7 @@ function Wait-CampusResume([string]$Source) {
 
 function Watch-CampusNetwork {
     $source = 'FYLG.CampusLogin.Power'
-    $mutex = [Threading.Mutex]::new($false,'Local\FYLG.CampusLogin.Watch')
+    $mutex = [Threading.Mutex]::new($false,$mutexPrefix + '.Watch')
     $locked = $false
     $notification = $null
     try {
@@ -371,9 +384,14 @@ if (Test-Path -LiteralPath $configPath) {
     if ($savedConfig.PSObject.Properties['Networks']) { $campusProfiles = @($savedConfig.Networks) }
 }
 if ($Mode -eq 'Check') {
-    $nic = Get-CampusAdapter
-    if (!$nic) { '目标校园网未连接'; exit 1 }
-    Get-CampusState
+    try {
+        $nic = Get-CampusAdapter
+        if (!$nic) { '目标校园网未连接'; exit 1 }
+        Get-CampusState
+    } catch {
+        '认证检查失败：' + (Get-PortalFailureDetail $_.Exception)
+        exit 1
+    }
     exit
 }
 $attempts = if ($Mode -eq 'Run') { 24 } else { 2 }
