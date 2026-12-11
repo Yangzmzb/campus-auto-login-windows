@@ -1,46 +1,56 @@
 ﻿$ErrorActionPreference = 'Stop'
-$source = Split-Path $PSScriptRoot
-$tempRoot = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
-[IO.Directory]::CreateDirectory($tempRoot) | Out-Null
-$state = Join-Path $tempRoot 'account.xml'
-$testScript = Join-Path $tempRoot 'TestSettings.ps1'
-$trigger = '    try { return ($form.ShowDialog()'
-$click = @'
-    $form.Opacity = 0
-    $form.Add_Shown({
-        try {
-            if ($saved) {
-                if (($networksBox.Lines -join ',') -ne 'FYLG-WIFI,Dorm-WiFi') {throw 'Saved list did not reload'}
-                $networksBox.Lines = @('Dorm-WiFi')
-            } else {
-                if (($networksBox.Lines -join ',') -cne 'FYLG-WIFI') {throw 'Unexpected initial list'}
-                $inputs[0].Text = 'fixture'
-                $inputs[1].Text = 'fixture-password'
-                $inputs[2].SelectedIndex = 1
-                $networksBox.Lines = @('FYLG-WIFI','Dorm-WiFi')
-            }
-            $save.PerformClick()
-            if ($form.DialogResult -ne 'OK') {throw $hint.Text}
-        } catch { $script:failure = $_.Exception.Message; $form.Close() }
-    })
-'@
-try {
-    Copy-Item (Join-Path $source 'school.json') $tempRoot
-    $code = [IO.File]::ReadAllText((Join-Path $source 'CampusLogin.ps1'))
-    $code = $code.Replace("Join-Path `$env:LOCALAPPDATA 'CampusLogin-DrCOM'", '$PSScriptRoot')
-    $code = $code.Substring(0,$code.IndexOf("if (`$MyInvocation.InvocationName -eq '.')"))
-    $code = $code.Replace($trigger,$click + [Environment]::NewLine + $trigger)
-    $code += 'if (!(Show-Settings)) {throw "Settings test failed: $script:failure"}'
-    [IO.File]::WriteAllText($testScript,$code,(New-Object Text.UTF8Encoding($true)))
-    foreach ($expected in 'FYLG-WIFI,Dorm-WiFi','Dorm-WiFi') {
-        & (Join-Path $PSHOME 'powershell.exe') -NoProfile -STA -File $testScript
-        if ($LASTEXITCODE -ne 0) {throw 'Settings test failed'}
-        $data = Import-Clixml $state
-        if (($data.Networks -join ',') -cne $expected -or $data.Credential.GetNetworkCredential().Password -cne 'fixture-password') {throw 'Settings not preserved'}
-        if ([IO.File]::ReadAllText($state).Contains('fixture-password')) {throw 'Password stored in plaintext'}
+. "$PSScriptRoot/../CampusLogin.ps1"
+$stateDir = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
+$configPath = Join-Path $stateDir 'account.xml'
+$driver = {
+    param($form)
+    try {
+        $form.Opacity = 0
+        $list = $form.Controls['Networks']
+        if (($list.Lines -join ',') -cne $before) { throw 'Previously saved Wi-Fi names did not reload' }
+        $form.Controls['Account'].Text = 'fixture'
+        $form.Controls['Password'].Text = $password
+        $form.Controls['Provider'].SelectedIndex = $providerIndex
+        $list.Lines = [string[]]($after.Split(','))
+        $form.AcceptButton.PerformClick()
+        if ($form.DialogResult -ne 'OK') { throw $form.Controls['Status'].Text }
+    } catch {
+        $script:failure = $_.Exception.Message
+        $form.Close()
     }
-    'PASS: initial default, custom Wi-Fi, saved password, edit and reload'
+}
+$cases = @(
+    @{Before='FYLG-WIFI'; After='FYLG-WIFI,Dorm-WiFi'; Input='fixture-password'; Password='fixture-password'; Provider=1}
+    @{Before='FYLG-WIFI,Dorm-WiFi'; After='Dorm-WiFi'; Input=''; Password='fixture-password'; Provider=2}
+    @{Before='Dorm-WiFi'; After='FYLG-WIFI'; Input='fixture-new-password'; Password='fixture-new-password'; Provider=3}
+)
+try {
+    foreach ($case in $cases) {
+        $before=$case.Before
+        $after=$case.After
+        $password=$case.Input
+        $providerIndex=$case.Provider
+        if (!(Show-Settings -OnShown $driver)) {throw "Settings failed: $script:failure"}
+        $data = Import-Clixml -LiteralPath $configPath
+        if (($data.Networks -join ',') -cne $after -or $data.Provider -ne @($providers.Keys)[$providerIndex] -or
+            $data.Credential.GetNetworkCredential().Password -cne $case.Password) {throw 'Configuration did not round-trip'}
+        if ([IO.File]::ReadAllText($configPath).Contains($case.Password)) {throw 'Password stored in plaintext'}
+    }
+    $oldHash = (Get-FileHash -LiteralPath $configPath).Hash
+    $handle = [IO.File]::Open($configPath,'Open','Read','Read')
+    try {
+        $before='FYLG-WIFI'
+        $after='Blocked-WiFi'
+        $password=''
+        if ((Show-Settings -OnShown $driver) -or $script:failure -notlike '*无法更新设置文件*') {
+            throw 'A locked setting file should report save failure'
+        }
+    } finally { $handle.Dispose() }
+    if ((Get-FileHash -LiteralPath $configPath).Hash -ne $oldHash -or (Get-ChildItem -LiteralPath $stateDir -Filter '*.tmp')) {
+        throw 'Failed save changed the old file or left an encrypted staging file'
+    }
+    'PASS: exact production form, first save, existing settings, new password, locked-file recovery'
 } finally {
-    foreach ($file in $state,$testScript,(Join-Path $tempRoot 'school.json')) { [IO.File]::Delete($file) }
-    [IO.Directory]::Delete($tempRoot)
+    [IO.File]::Delete($configPath)
+    if ([IO.Directory]::Exists($stateDir)) { [IO.Directory]::Delete($stateDir) }
 }

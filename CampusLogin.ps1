@@ -11,17 +11,108 @@ $mutexPrefix = 'Local\FYLG.CampusLogin'
 $providers = [ordered]@{}
 foreach ($item in $school.providers.PSObject.Properties) { $providers[$item.Name] = [string]$item.Value }
 
-function Get-CampusConnection {
+function Initialize-CampusWindowsApi {
+    if ('FylgCampus.WindowsApi' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Threading;
+
+namespace FylgCampus {
+    public static class WindowsApi {
+        [DllImport("kernel32.dll", EntryPoint = "MoveFileExW", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        private static extern bool MoveFileEx(string source, string destination, uint flags);
+
+        public static void ReplaceSettings(string source, string destination) {
+            const uint ReplaceExisting = 1;
+            const uint WriteThrough = 8;
+            if (!MoveFileEx(source, destination, ReplaceExisting | WriteThrough))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
+    }
+
+    public sealed class ResumeNotification : IDisposable {
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate uint PowerCallback(IntPtr context, uint eventType, IntPtr setting);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Subscription {
+            public PowerCallback Callback;
+            public IntPtr Context;
+        }
+
+        [DllImport("powrprof.dll")]
+        private static extern uint PowerRegisterSuspendResumeNotification(uint flags, ref Subscription recipient, out IntPtr handle);
+
+        [DllImport("powrprof.dll")]
+        private static extern uint PowerUnregisterSuspendResumeNotification(IntPtr handle);
+
+        private readonly AutoResetEvent signal = new AutoResetEvent(false);
+        private readonly PowerCallback callback;
+        private IntPtr handle;
+        private long lastResume;
+
+        public ResumeNotification() {
+            callback = OnPowerEvent;
+            Subscription subscription = new Subscription { Callback = callback };
+            const uint DeviceNotifyCallback = 2;
+            uint result = PowerRegisterSuspendResumeNotification(DeviceNotifyCallback, ref subscription, out handle);
+            if (result != 0) {
+                signal.Dispose();
+                throw new Win32Exception((int)result);
+            }
+        }
+
+        private uint OnPowerEvent(IntPtr context, uint eventType, IntPtr setting) {
+            const uint Suspend = 4;
+            const uint ResumeSuspend = 7;
+            const uint ResumeAutomatic = 18;
+            if (eventType == Suspend) Interlocked.Exchange(ref lastResume, 0);
+            if (eventType == ResumeSuspend || eventType == ResumeAutomatic) {
+                // Windows can deliver both resume messages for the same wake.
+                long now = Stopwatch.GetTimestamp();
+                long previous = Interlocked.Exchange(ref lastResume, now);
+                if (previous == 0 || now - previous >= 5 * Stopwatch.Frequency) {
+                    try { signal.Set(); }
+                    catch (ObjectDisposedException) { }
+                }
+            }
+            return 0;
+        }
+
+        public bool Wait(int milliseconds) { return signal.WaitOne(milliseconds); }
+
+        public void Dispose() {
+            if (handle == IntPtr.Zero) return;
+            PowerUnregisterSuspendResumeNotification(handle);
+            handle = IntPtr.Zero;
+            signal.Dispose();
+            GC.KeepAlive(callback);
+        }
+    }
+}
+'@
+}
+
+function Get-CampusConnection([switch]$LocalOnly) {
     $route = @(Find-NetRoute -RemoteIPAddress ([uri]$portal).Host -ErrorAction SilentlyContinue |
         Where-Object { $_.IPAddress } | Select-Object -First 1)
     if (!$route.Count) { return }
     $index = $route[0].InterfaceIndex
     $profile = Get-NetConnectionProfile -InterfaceIndex $index -ErrorAction SilentlyContinue
     if ($profile.Name -cnotin $campusProfiles) { return }
+    if (!$LocalOnly) {
+        # Read the IPv4 routing table without contacting the reference address.
+        $egress = Find-NetRoute -RemoteIPAddress '223.5.5.5' -ErrorAction SilentlyContinue |
+            Where-Object { $_.IPAddress } | Select-Object -First 1
+        if (!$egress -or $egress.InterfaceIndex -ne $index) { return }
+    }
     $ip = $route[0].IPAddress
     $mac = (Get-NetAdapter -InterfaceIndex $index).MacAddress -replace '[-:]',''
     if ($mac -match '^[0-9A-Fa-f]{12}$') {
-        [pscustomobject]@{ IP=$ip; Mac=$mac; Profile=$profile.Name; Key="$index/$ip/$mac/$($profile.Name)" }
+        [pscustomobject]@{ IP=$ip; Mac=$mac; Profile=$profile.Name; InterfaceIndex=$index; Key="$index/$ip/$mac/$($profile.Name)" }
     }
 }
 
@@ -38,15 +129,17 @@ function Get-CampusAdapter {
     $connection
 }
 
-function Read-Direct([string]$Address) {
+function Read-Direct([string]$Address, [int]$ExpectedStatus = 200) {
     $request = [Net.HttpWebRequest]::Create($Address)
     $request.Proxy = $null
     $request.AllowAutoRedirect = $false
+    $request.KeepAlive = $false
     $request.Timeout = 5000
     $request.ReadWriteTimeout = 5000
     $response = $request.GetResponse()
     try {
-        if ([int]$response.StatusCode -ne 200) { throw '响应状态异常' }
+        if ([int]$response.StatusCode -ne $ExpectedStatus) { throw '响应状态异常' }
+        if ($ExpectedStatus -eq 204) { return }
         $reader = New-Object IO.StreamReader($response.GetResponseStream())
         try { $reader.ReadToEnd() } finally { $reader.Dispose() }
     } finally { $response.Dispose() }
@@ -61,23 +154,59 @@ function Get-PortalResult([string]$Path, [System.Collections.IDictionary]$Fields
     $Matches[1] | ConvertFrom-Json
 }
 
-function Get-CampusState {
-    $state = Get-PortalResult '/drcom/chkstatus' @{}
-    if ([string]$state.result -eq '1') { return 'Online' }
-    if ([string]$state.result -ne '0') { throw '无法确认认证状态' }
-    try {
-        if ((Read-Direct 'https://www.msftconnecttest.com/connecttest.txt').Trim() -eq 'Microsoft Connect Test') { return 'Online' }
-    } catch { }
-    try {
-        if ((Read-Direct 'https://www.baidu.com/') -match '(?i)<html\b') { return 'Online' }
-    } catch { }
-    'LoginNeeded'
+function Resolve-CampusProbeAddresses([string]$Address) {
+    [Net.Dns]::GetHostAddresses(([uri]$Address).Host)
 }
 
-function Get-ConnectivityRedirect {
-    $probe = [Net.HttpWebRequest]::Create('http://www.msftconnecttest.com/connecttest.txt')
+function Test-CampusProbeRoute([string]$Address, $Connection) {
+    $addresses = @(Resolve-CampusProbeAddresses $Address)
+    if (!$addresses.Count) { throw 'No probe address was resolved' }
+    foreach ($ip in $addresses) {
+        $route = Find-NetRoute -RemoteIPAddress ([string]$ip) -ErrorAction SilentlyContinue |
+            Where-Object { $_.IPAddress } | Select-Object -First 1
+        if (!$route -or $route.InterfaceIndex -ne $Connection.InterfaceIndex) { return $false }
+    }
+    return (Get-CampusConnection).Key -ceq $Connection.Key
+}
+
+function Get-CampusInternetState($Connection) {
+    $skipped = $false
+    $sites = [ordered]@{'https://connect.rom.miui.com/generate_204'=204; 'https://www.baidu.com/'=200}
+    foreach ($site in $sites.Keys) {
+        if (!$Connection -or (Get-CampusConnection).Key -cne $Connection.Key) { return 'RouteSkipped' }
+        try {
+            if (!(Test-CampusProbeRoute $site $Connection)) {
+                $skipped = $true
+                continue
+            }
+            $body = Read-Direct $site -ExpectedStatus $sites[$site]
+            if ($sites[$site] -eq 204 -or $body -match '(?i)<html\b') { return 'Online' }
+        } catch { }
+    }
+    if ($skipped) { return 'RouteSkipped' }
+    'Offline'
+}
+
+function Get-CampusState($Connection) {
+    if (!$Connection -or (Get-CampusConnection).Key -cne $Connection.Key) { return 'RouteSkipped' }
+    $state = Get-PortalResult '/drcom/chkstatus' @{}
+    if ([string]$state.result -eq '1') { return 'PortalOnline' }
+    if ([string]$state.result -ne '0') { throw '无法确认认证状态' }
+    # This portal can report 0 even when campus Internet already works.
+    $internet = Get-CampusInternetState $Connection
+    if ($internet -eq 'Offline') { return 'LoginNeeded' }
+    $internet
+}
+
+function Get-ConnectivityRedirect($Connection) {
+    $address = 'http://www.msftconnecttest.com/connecttest.txt'
+    try {
+        if (!(Test-CampusProbeRoute $address $Connection)) { return }
+    } catch { return }
+    $probe = [Net.HttpWebRequest]::Create($address)
     $probe.Proxy = $null
     $probe.AllowAutoRedirect = $false
+    $probe.KeepAlive = $false
     $probe.Timeout = 4000
     try {
         $response = $probe.GetResponse()
@@ -92,14 +221,17 @@ function Get-AccessController($Adapter) {
         $controller = @{IP=$school.controller.ip; Name=$school.controller.name}
     }
     $url = $null
-    $location = Get-ConnectivityRedirect
+    $location = Get-ConnectivityRedirect $Adapter
     if ([uri]::TryCreate([string]$location,[UriKind]::Absolute,[ref]$url) -and
-        $url.GetLeftPart([UriPartial]::Authority) -eq $portal -and $url.AbsolutePath -eq '/a79.htm') {
+        $url.GetLeftPart([UriPartial]::Authority) -eq $portal -and !$url.UserInfo) {
         Add-Type -AssemblyName System.Web
         $query = [Web.HttpUtility]::ParseQueryString($url.Query)
-        if (!$query['wlanuserip'] -or $query['wlanuserip'] -eq $Adapter.IP) {
-            $controller = @{IP=[string]$query['wlanacip']; Name=[string]$query['wlanacname']}
+        if ($query['wlanuserip'] -and $query['wlanuserip'] -ne $Adapter.IP) { return $controller }
+        $address = $null
+        if ([Net.IPAddress]::TryParse($query['wlanacip'],[ref]$address)) {
+            $controller.IP = $address.ToString()
         }
+        if ($query['wlanacname']) { $controller.Name = [string]$query['wlanacname'] }
     }
     return $controller
 }
@@ -119,7 +251,7 @@ function Get-LoginFields($Settings, $Adapter, $Controller) {
 function Get-PortalFailureDetail([Exception]$Exception) {
     while ($Exception -and $Exception -isnot [Net.WebException]) {
         if ($Exception -is [NotSupportedException] -and $Exception.Message -ceq 'Campus portal profile mismatch') {
-            return '学校认证门户标识或登录方式与预期不符，请打开校园网认证页确认。'
+            return '学校认证门户标识或登录方式与预期不符。请打开学校认证页核实，确认学校已变更配置后更新 school.json。'
         }
         $Exception = $Exception.InnerException
     }
@@ -140,16 +272,27 @@ function Invoke-CampusLogin([int]$Attempts, [string]$ExpectedConnection) {
             $nic = Get-CampusAdapter
             if ($nic) {
                 if ($ExpectedConnection -and $nic.Key -cne $ExpectedConnection) { return '检测到切网，已跳过本次认证。' }
-                if ((Get-CampusState) -eq 'Online') { return '已联网，已跳过登录。' }
+                $state = Get-CampusState $nic
+                if ($state -eq 'Online') { return '已联网，已跳过登录。' }
+                if ($state -eq 'PortalOnline') { return '学校门户显示终端已在线，已跳过登录。如仍无法上网，请联系学校网络中心。' }
+                if ($state -eq 'RouteSkipped') { return '校园网出网路由不匹配，已跳过检查。' }
                 # During sign-in Windows may acquire an address before Internet access settles.
                 Start-Sleep -Seconds 4
                 $nic = Get-CampusAdapter
                 if ($nic) {
                     if ($ExpectedConnection -and $nic.Key -cne $ExpectedConnection) { return '检测到切网，已跳过本次认证。' }
-                    if ((Get-CampusState) -eq 'Online') { return '已联网，已跳过登录。' }
+                    $state = Get-CampusState $nic
+                    if ($state -eq 'Online') { return '已联网，已跳过登录。' }
+                    if ($state -eq 'PortalOnline') { return '学校门户显示终端已在线，已跳过登录。如仍无法上网，请联系学校网络中心。' }
+                    if ($state -eq 'RouteSkipped') { return '校园网出网路由不匹配，已跳过检查。' }
                     break
                 }
             }
+        } catch [NotSupportedException] {
+            if ($_.Exception.Message -ceq 'Campus portal profile mismatch') {
+                return '认证未通过：' + (Get-PortalFailureDetail $_.Exception)
+            }
+            throw
         } catch {
             $nic = $null
             $portalFailure = Get-PortalFailureDetail $_.Exception
@@ -171,8 +314,18 @@ function Invoke-CampusLogin([int]$Attempts, [string]$ExpectedConnection) {
     try {
         $answer = Get-PortalResult ':801/eportal/portal/login' $fields
     } catch { return '认证未通过：' + (Get-PortalFailureDetail $_.Exception) }
-    if ([string]$answer.result -in '1','ok') { return '校园网认证成功。' }
-    if ([string]$answer.ret_code -eq '2') { return '学校认证系统提示：终端 IP 已经在线。' }
+    if ([string]$answer.ret_code -eq '2') {
+        return '未确认联网：学校提示终端 IP 已经在线，已跳过再次登录。如仍无法上网，请联系学校网络中心。'
+    }
+    if ([string]$answer.result -in '1','ok') {
+        for ($recheck = 0; $recheck -lt 2; $recheck++) {
+            $internet = Get-CampusInternetState $nic
+            if ($internet -eq 'RouteSkipped') { return '学校返回认证成功，出网路由不匹配，已跳过联网复查。' }
+            if ($internet -eq 'Online') { return '学校返回认证成功，国内站点连通性复查通过。' }
+            if ($recheck -eq 0) { Start-Sleep -Seconds 2 }
+        }
+        return '未确认联网：学校返回认证成功，但两个国内检测站点均未通过复查。'
+    }
     $code = [string]$answer.ret_code
     if ($code -notmatch '^\d{1,8}$') { $code = '未知' }
     $reason = switch ($code) {
@@ -200,7 +353,7 @@ function Invoke-CampusCheck([int]$Attempts, [string]$ExpectedConnection) {
         if (!$locked) { return '另一处校园网检查正在进行，本次已跳过。' }
         try { $message = Invoke-CampusLogin $Attempts $ExpectedConnection }
         catch { $message = '认证未通过：读取本机配置或认证状态失败，请重新打开设置。' }
-        if ([IO.Directory]::Exists($stateDir) -and (Test-Path -LiteralPath $PSCommandPath)) {
+        if ([IO.Directory]::Exists($stateDir) -and (!$PSCommandPath -or (Test-Path -LiteralPath $PSCommandPath))) {
             try {
                 $line = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '  ' + $message
                 [IO.File]::WriteAllText((Join-Path $stateDir 'status.txt'), $line, [Text.UTF8Encoding]::new($true))
@@ -213,7 +366,8 @@ function Invoke-CampusCheck([int]$Attempts, [string]$ExpectedConnection) {
     }
 }
 
-function Wait-CampusResume([string]$Source) {
+function Wait-CampusResume([string]$Source, $NativeResume) {
+    if ($NativeResume) { return $NativeResume.Wait(15000) }
     $event = Wait-Event -SourceIdentifier $Source -Timeout 15
     $resumed = $false
     while ($event) {
@@ -224,20 +378,35 @@ function Wait-CampusResume([string]$Source) {
     $resumed
 }
 
+function Get-CampusMonotonicSeconds {
+    [Diagnostics.Stopwatch]::GetTimestamp() / [double][Diagnostics.Stopwatch]::Frequency
+}
+
 function Watch-CampusNetwork {
     $source = 'FYLG.CampusLogin.Power'
     $mutex = [Threading.Mutex]::new($false,$mutexPrefix + '.Watch')
     $locked = $false
     $notification = $null
+    $nativeResume = $null
     try {
         try { $locked = $mutex.WaitOne(0) }
         catch [Threading.AbandonedMutexException] { $locked = $true }
         if (!$locked) { return }
-        try { Register-ObjectEvent -InputObject ([Microsoft.Win32.SystemEvents]) -EventName PowerModeChanged -SourceIdentifier $source }
-        catch { Write-Verbose 'Windows power events unavailable. Using periodic network checks.' }
+        try {
+            Initialize-CampusWindowsApi
+            $nativeResume = [FylgCampus.ResumeNotification]::new()
+        } catch {
+            try { Register-ObjectEvent -InputObject ([Microsoft.Win32.SystemEvents]) -EventName PowerModeChanged -SourceIdentifier $source }
+            catch { Write-Verbose 'Windows power events unavailable. Using periodic network checks.' }
+        }
         $resumed = $false
         $previous = $null
         $configStamp = $null
+        $pendingCheck = $false
+        $lastChecks = [Collections.Generic.Dictionary[string,double]]::new([StringComparer]::Ordinal)
+        $nextInternetCheck = 0
+        $failedInternetChecks = 0
+        $suppressPeriodicLogin = $false
         while (Test-Path -LiteralPath $PSCommandPath) {
             $connection = $null
             try {
@@ -250,13 +419,45 @@ function Watch-CampusNetwork {
                         if ($saved.PSObject.Properties['Networks']) { $campusProfiles = @($saved.Networks) }
                         $configStamp = $file.LastWriteTimeUtc
                         $previous = $null
+                        $lastChecks.Clear()
                     }
                     $connection = Get-CampusConnection
                 }
             } catch { Write-Verbose 'Campus network state temporarily unavailable.' }
-            if ($connection -and ($resumed -or $connection.Key -cne $previous)) {
+            if (!$connection) {
+                $pendingCheck = $false
+                $failedInternetChecks = 0
+            } else {
+                $now = Get-CampusMonotonicSeconds
+                if ($connection.Key -cne $previous) { $suppressPeriodicLogin = $false }
+                if ($resumed -or $connection.Key -cne $previous) {
+                    $pendingCheck = $true
+                    $failedInternetChecks = 0
+                }
+                if (!$pendingCheck -and $now -ge $nextInternetCheck) {
+                    $state = try { Get-CampusState $connection } catch { 'Unknown' }
+                    if ($state -ne 'LoginNeeded') {
+                        $failedInternetChecks = 0
+                        if ($state -eq 'Online') { $suppressPeriodicLogin = $false }
+                    } elseif (!$suppressPeriodicLogin) {
+                        $failedInternetChecks++
+                        if ($failedInternetChecks -ge 2) { $pendingCheck = $true }
+                    }
+                    $nextInternetCheck = (Get-CampusMonotonicSeconds) + 60
+                }
+            }
+            if ($pendingCheck -and (!$lastChecks.ContainsKey($connection.Profile) -or
+                ((Get-CampusMonotonicSeconds) - $lastChecks[$connection.Profile]) -ge 30)) {
                 $message = Invoke-CampusCheck -Attempts 6 -ExpectedConnection $connection.Key
-                if ($message -like '认证未通过*') {
+                $now = Get-CampusMonotonicSeconds
+                $lastChecks[$connection.Profile] = $now
+                $nextInternetCheck = $now + 60
+                $pendingCheck = $false
+                $failedInternetChecks = 0
+                $suppressPeriodicLogin = $message -like '认证未通过：学校拒绝认证*' -or
+                    $message -like '认证未通过：学校认证门户标识*' -or
+                    $message -like '未确认联网：学校提示终端 IP 已经在线*'
+                if ($message -like '认证未通过*' -or $message -like '未确认联网*') {
                     try {
                         if (!$notification) {
                             Add-Type -AssemblyName System.Windows.Forms
@@ -266,16 +467,18 @@ function Watch-CampusNetwork {
                             $notification.Text = '阜理工校园网自动连接'
                         }
                         $notification.Visible = $true
-                        $notification.ShowBalloonTip(8000,'校园网自动登录失败',$message,'Warning')
+                        $title = if ($message -like '未确认联网*') { '校园网连接未确认' } else { '校园网自动登录失败' }
+                        $notification.ShowBalloonTip(8000,$title,$message,'Warning')
                     } catch { Write-Verbose 'Windows notification could not be displayed.' }
                 }
             }
             $previous = $connection.Key
-            $resumed = Wait-CampusResume $source
+            $resumed = Wait-CampusResume $source $nativeResume
             if ($notification) { $notification.Visible = $false }
         }
     } finally {
         if ($notification) { $notification.Dispose() }
+        if ($nativeResume) { $nativeResume.Dispose() }
         if ($locked) {
             Unregister-Event -SourceIdentifier $source -ErrorAction SilentlyContinue
             Remove-Event -SourceIdentifier $source -ErrorAction SilentlyContinue
@@ -285,7 +488,19 @@ function Watch-CampusNetwork {
     }
 }
 
-function Show-Settings {
+function Save-CampusSettings($Settings) {
+    Initialize-CampusWindowsApi
+    [IO.Directory]::CreateDirectory($stateDir) | Out-Null
+    $temp = Join-Path $stateDir ([guid]::NewGuid().ToString() + '.tmp')
+    try {
+        $Settings | Export-Clixml -LiteralPath $temp
+        [FylgCampus.WindowsApi]::ReplaceSettings($temp,$configPath)
+    } finally {
+        [IO.File]::Delete($temp)
+    }
+}
+
+function Show-Settings([scriptblock]$OnShown) {
     Add-Type -AssemblyName System.Windows.Forms
     Add-Type -AssemblyName System.Drawing
     [Windows.Forms.Application]::EnableVisualStyles()
@@ -311,6 +526,7 @@ function Show-Settings {
             $box.DropDownStyle = 'DropDownList'
             $box.Items.AddRange([object[]]@($providers.Keys))
         } else { $box = New-Object Windows.Forms.TextBox }
+        $box.Name = @('Account','Password','Provider')[$row]
         $box.SetBounds(125,$y,265,28)
         $form.Controls.Add($box)
         $inputs += $box
@@ -321,6 +537,7 @@ function Show-Settings {
     $networkLabel.SetBounds(22,147,104,58)
     $form.Controls.Add($networkLabel)
     $networksBox = New-Object Windows.Forms.TextBox
+    $networksBox.Name = 'Networks'
     $networksBox.Multiline = $true
     $networksBox.AcceptsReturn = $true
     $networksBox.ScrollBars = 'Vertical'
@@ -336,6 +553,7 @@ function Show-Settings {
         if ($saved.PSObject.Properties['Networks']) { $networksBox.Lines = [string[]]$saved.Networks }
     }
     $hint = New-Object Windows.Forms.Label
+    $hint.Name = 'Status'
     $hint.Text = '密码由 Windows 加密保存在当前用户下。'
     if ($saved) { $hint.Text = '修改 Wi-Fi 或运营商时，可以留空密码沿用已存密码。' }
     $hint.SetBounds(22,246,426,48)
@@ -360,19 +578,19 @@ function Show-Settings {
                 $secure = ConvertTo-SecureString $inputs[1].Text -AsPlainText -Force
                 $cred = New-Object Management.Automation.PSCredential($account,$secure)
             }
-            [IO.Directory]::CreateDirectory($stateDir) | Out-Null
-            $temp = Join-Path $stateDir ([guid]::NewGuid().ToString() + '.tmp')
-            try {
-                [pscustomobject]@{Credential=$cred; Provider=$inputs[2].SelectedItem.ToString(); Networks=$networks} | Export-Clixml -LiteralPath $temp
-                if ([IO.File]::Exists($configPath)) { [IO.File]::Replace($temp,$configPath,[System.Management.Automation.Language.NullString]::Value) }
-                else { [IO.File]::Move($temp,$configPath) }
-            } finally { if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) } }
+            Save-CampusSettings ([pscustomobject]@{Credential=$cred; Provider=$inputs[2].SelectedItem.ToString(); Networks=$networks})
             $form.DialogResult = 'OK'
             $form.Close()
         } catch {
-            $hint.Text = '保存失败。' + $_.Exception.GetBaseException().GetType().Name
+            $cause = $_.Exception.GetBaseException()
+            if ($cause -is [ComponentModel.Win32Exception] -and $cause.NativeErrorCode -in 5,32,33) {
+                $hint.Text = '无法更新设置文件。请关闭占用文件的程序，或确认当前用户可以修改设置目录。'
+            } else {
+                $hint.Text = '保存失败。' + $cause.GetType().Name
+            }
         }
     })
+    if ($OnShown) { $form.Add_Shown($OnShown) }
     try { return ($form.ShowDialog() -eq 'OK') } finally { $form.Dispose() }
 }
 
@@ -387,7 +605,7 @@ if ($Mode -eq 'Check') {
     try {
         $nic = Get-CampusAdapter
         if (!$nic) { '目标校园网未连接'; exit 1 }
-        Get-CampusState
+        Get-CampusState $nic
     } catch {
         '认证检查失败：' + (Get-PortalFailureDetail $_.Exception)
         exit 1
