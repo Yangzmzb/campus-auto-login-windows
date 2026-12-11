@@ -25,6 +25,9 @@ namespace FylgCampus {
         [DllImport("kernel32.dll", EntryPoint = "MoveFileExW", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
         private static extern bool MoveFileEx(string source, string destination, uint flags);
 
+        [DllImport("user32.dll", ExactSpelling = true)]
+        public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+
         public static void ReplaceSettings(string source, string destination) {
             const uint ReplaceExisting = 1;
             const uint WriteThrough = 8;
@@ -501,50 +504,84 @@ function Save-CampusSettings($Settings) {
 }
 
 function Show-Settings([scriptblock]$OnShown) {
+    $previousDpiContext = [IntPtr]::Zero
+    try {
+        Initialize-CampusWindowsApi
+        # DPI_AWARENESS_CONTEXT_SYSTEM_AWARE
+        $previousDpiContext = [FylgCampus.WindowsApi]::SetThreadDpiAwarenessContext([IntPtr]::new(-2))
+    } catch { Write-Verbose 'System DPI awareness is unavailable in this Windows session.' }
+    try { Show-CampusSettingsDialog $OnShown }
+    finally {
+        if ($previousDpiContext -ne [IntPtr]::Zero) {
+            [void][FylgCampus.WindowsApi]::SetThreadDpiAwarenessContext($previousDpiContext)
+        }
+    }
+}
+
+function Show-CampusSettingsDialog([scriptblock]$OnShown) {
     Add-Type -AssemblyName System.Windows.Forms
     Add-Type -AssemblyName System.Drawing
     [Windows.Forms.Application]::EnableVisualStyles()
     $form = New-Object Windows.Forms.Form
+    $form.SuspendLayout()
     $form.Text = '校园网自动登录'
     $form.Font = New-Object Drawing.Font('Microsoft YaHei UI',10)
-    $form.ClientSize = New-Object Drawing.Size(470,352)
+    $form.AutoScaleMode = 'Font'
+    $form.AutoSize = $true
+    $form.AutoSizeMode = 'GrowAndShrink'
+    $form.Padding = [Windows.Forms.Padding]::new(18)
     $form.FormBorderStyle = 'FixedDialog'
     $form.MaximizeBox = $false
     $form.StartPosition = 'CenterScreen'
-    $form.AutoScaleMode = 'Dpi'
     $form.TopMost = $true
+    $layout = [Windows.Forms.TableLayoutPanel]::new()
+    $layout.AutoSize = $true
+    $layout.AutoSizeMode = 'GrowAndShrink'
+    $layout.Location = [Drawing.Point]::new(18,18)
+    $layout.MinimumSize = [Drawing.Size]::new(420,0)
+    $layout.ColumnCount = 2
+    $layout.RowCount = 6
+    [void]$layout.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('AutoSize'))
+    [void]$layout.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('Percent',100))
+    $form.Controls.Add($layout)
     $inputs = @()
     $names = @('校园网账号','密码','运营商')
     for ($row=0; $row -lt 3; $row++) {
-        $y = 22 + 40*$row
         $label = New-Object Windows.Forms.Label
         $label.Text = $names[$row]
-        $label.SetBounds(22,$y,95,28)
-        $form.Controls.Add($label)
+        $label.AutoSize = $true
+        $label.Anchor = 'Left'
+        $label.Margin = [Windows.Forms.Padding]::new(0,6,14,6)
+        $layout.Controls.Add($label,0,$row)
         if ($row -eq 2) {
             $box = New-Object Windows.Forms.ComboBox
             $box.DropDownStyle = 'DropDownList'
             $box.Items.AddRange([object[]]@($providers.Keys))
         } else { $box = New-Object Windows.Forms.TextBox }
         $box.Name = @('Account','Password','Provider')[$row]
-        $box.SetBounds(125,$y,265,28)
-        $form.Controls.Add($box)
+        $box.Anchor = 'Left,Right'
+        $box.Margin = [Windows.Forms.Padding]::new(0,6,0,6)
+        $layout.Controls.Add($box,1,$row)
         $inputs += $box
     }
     $inputs[1].UseSystemPasswordChar = $true
     $networkLabel = New-Object Windows.Forms.Label
     $networkLabel.Text = "校园 Wi-Fi 名称`n每行一个"
-    $networkLabel.SetBounds(22,147,104,58)
-    $form.Controls.Add($networkLabel)
+    $networkLabel.AutoSize = $true
+    $networkLabel.Anchor = 'Top,Left'
+    $networkLabel.Margin = [Windows.Forms.Padding]::new(0,8,14,0)
+    $layout.Controls.Add($networkLabel,0,3)
     $networksBox = New-Object Windows.Forms.TextBox
     $networksBox.Name = 'Networks'
     $networksBox.Multiline = $true
     $networksBox.AcceptsReturn = $true
     $networksBox.ScrollBars = 'Vertical'
     $networksBox.WordWrap = $false
-    $networksBox.SetBounds(125,144,310,90)
+    $networksBox.Anchor = 'Top,Left,Right'
+    $networksBox.Margin = [Windows.Forms.Padding]::new(0,6,0,8)
+    $networksBox.Height = 86
     $networksBox.Lines = [string[]]$campusProfiles
-    $form.Controls.Add($networksBox)
+    $layout.Controls.Add($networksBox,1,3)
     $saved = $null
     if (Test-Path -LiteralPath $configPath) {
         $saved = Import-Clixml -LiteralPath $configPath
@@ -556,12 +593,21 @@ function Show-Settings([scriptblock]$OnShown) {
     $hint.Name = 'Status'
     $hint.Text = '密码由 Windows 加密保存在当前用户下。'
     if ($saved) { $hint.Text = '修改 Wi-Fi 或运营商时，可以留空密码沿用已存密码。' }
-    $hint.SetBounds(22,246,426,48)
-    $form.Controls.Add($hint)
+    $hint.AutoSize = $true
+    $hint.Dock = 'Fill'
+    $hint.MaximumSize = [Drawing.Size]::new(420,0)
+    $hint.Margin = [Windows.Forms.Padding]::new(0,6,0,10)
+    $layout.Controls.Add($hint,0,4)
+    $layout.SetColumnSpan($hint,2)
     $save = New-Object Windows.Forms.Button
     $save.Text = '保存并检查联网'
-    $save.SetBounds(281,300,154,34)
-    $form.Controls.Add($save)
+    $save.AutoSize = $true
+    $save.AutoSizeMode = 'GrowAndShrink'
+    $save.Anchor = 'Right'
+    $save.Padding = [Windows.Forms.Padding]::new(12,4,12,4)
+    $save.Margin = [Windows.Forms.Padding]::new(0,4,0,0)
+    $layout.Controls.Add($save,0,5)
+    $layout.SetColumnSpan($save,2)
     $form.AcceptButton = $save
     $save.Add_Click({
         $account = $inputs[0].Text.Trim()
@@ -591,6 +637,7 @@ function Show-Settings([scriptblock]$OnShown) {
         }
     })
     if ($OnShown) { $form.Add_Shown($OnShown) }
+    $form.ResumeLayout($true)
     try { return ($form.ShowDialog() -eq 'OK') } finally { $form.Dispose() }
 }
 
